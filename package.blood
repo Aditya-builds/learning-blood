@@ -1,0 +1,6 @@
+Package {
+    name: "tower_defense"
+    version: "0.1.0"
+    entry: "tower_defense.main"
+    toolchain: "0.0.28"
+}

@@ -1,0 +1,91 @@
+// Terminal front end: print the map, read commands, run waves.
+namespace tower_defense
+
+fn help_text() -> str {
+    """
+    Tower Defense
+    Place towers on grass, then send a wave. Towers shoot the enemy
+    furthest along the path. Stop every creep before it reaches X.
+
+      place X Y   build a tower (costs ${TOWER_COST} gold)
+      start       send the next wave
+      help        show this text
+      quit        leave
+
+    """
+}
+
+fn write(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(s)?
+}
+
+fn pause_tick() needs { std.sys.Stdio, std.sys.Clock } {
+    if !std.sys.Stdio.is_tty(1) { return }
+    let start = std.sys.Clock.now()
+    // About 180 ms so a wave is watchable in a terminal.
+    while std.sys.Clock.now() - start < 180000000 {}
+}
+
+fn play_wave(mut game: Game) needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    write("\n")?
+    while wave_running(game) && game.status == .Playing {
+        tick(mut game)
+        if std.sys.Stdio.is_tty(1) { write("\u{1b}[2J\u{1b}[H")? }
+        write(render(game))?
+        pause_tick()
+    }
+}
+
+fn handle(mut game: Game, line: str) -> str needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let text = std.text.trim(line)
+    if text.is_empty() { return "" }
+    let parts = std.text.split(text, " ")
+    let cmd = parts[0]
+    match cmd {
+        "help" | "h" => help_text()
+        "quit" | "q" => {
+            game.status = .Lost
+            "Bye.\n"
+        }
+        "start" | "s" => {
+            if game.status != .Playing { return render(game) }
+            if wave_running(game) { return "A wave is already running.\n" }
+            if !start_wave(mut game) { return "No wave left to start.\n" }
+            play_wave(mut game)?
+            render(game)
+        }
+        "place" | "p" => {
+            if parts.len() < 3 { return "Use: place X Y\n" }
+            let x = std.num.parse_u64(parts[1]) catch {
+                std.Malformed { .. } | std.Overflow { .. } => return "X and Y must be numbers.\n"
+            }
+            let y = std.num.parse_u64(parts[2]) catch {
+                std.Malformed { .. } | std.Overflow { .. } => return "X and Y must be numbers.\n"
+            }
+            try {
+                place_tower(mut game, x, y)?
+                render(game)
+            } catch {
+                e => "${place_error_text(e)}\n"
+            }
+        }
+        _ => "Unknown command. Type help.\n"
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.io.TooLong } {
+    provide { std.sys.Host } {
+        let game = new_game()
+        write(help_text())?
+        write(render(game))?
+        let reader = std.io.StdinLineReader.new(std.io.Options {})
+        while game.status == .Playing {
+            write("> ")?
+            let .Some(line) = reader.next_line()? else { break }
+            let reply = handle(mut game, line)?
+            if !reply.is_empty() { write(reply)? }
+        }
+        if game.status != .Playing { write(render(game))? }
+        0
+    }
+}

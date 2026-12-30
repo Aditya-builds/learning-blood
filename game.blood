@@ -1,0 +1,305 @@
+// Tower defense rules: map, waves, targeting, and the economy.
+// The terminal UI in main.blood only draws this state and sends commands.
+namespace tower_defense
+
+pub const WIDTH: u64 = 12
+pub const HEIGHT: u64 = 8
+pub const START_GOLD: u64 = 50
+pub const START_LIVES: u64 = 8
+pub const TOWER_COST: u64 = 25
+pub const TOWER_DAMAGE: u64 = 2
+pub const TOWER_RANGE2: u64 = 2 // squared tile distance; covers the road beside the tower
+pub const TOWER_COOLDOWN: u64 = 1
+pub const KILL_GOLD: u64 = 8
+pub const WAVE_COUNT: u64 = 4
+pub const SPAWN_GAP: u64 = 3
+pub const MOVE_EVERY: u64 = 2 // enemies step every other tick so they stay visible
+
+@derive(Copy, Eq) pub enum Status { Playing, Won, Lost }
+
+@derive(Copy, Eq) pub enum PlaceError { GameOver, OffMap, OnPath, Occupied, Broke }
+
+@derive(Copy, Eq) pub struct Cell { pub x: u64, pub y: u64 }
+
+@derive(Copy, Eq) pub struct Enemy {
+    pub path_i: u64
+    pub hp: u64
+}
+
+@derive(Copy, Eq) pub struct Tower {
+    pub x: u64
+    pub y: u64
+    pub cooldown: u64
+}
+
+pub struct Game {
+    pub gold: u64
+    pub lives: u64
+    pub wave: u64
+    pub status: Status
+    pub path: Vec<Cell>
+    pub towers: Vec<Tower>
+    pub enemies: Vec<Enemy>
+    pub to_spawn: u64
+    pub spawn_wait: u64
+    pub wave_hp: u64
+    pub tick_n: u64
+}
+
+/// One winding dirt road from the left edge to the right edge.
+pub fn default_path() -> Vec<Cell> {
+    let path: Vec<Cell> = []
+    // Across the middle, down, across, up, then out the right side.
+    for x in 0..5 { path.push(Cell { x, y: 3 }) }
+    path.push(Cell { x: 4, y: 2 })
+    path.push(Cell { x: 4, y: 1 })
+    for x in 5..9 { path.push(Cell { x, y: 1 }) }
+    path.push(Cell { x: 8, y: 2 })
+    path.push(Cell { x: 8, y: 3 })
+    path.push(Cell { x: 8, y: 4 })
+    path.push(Cell { x: 8, y: 5 })
+    for x in 9..WIDTH { path.push(Cell { x, y: 5 }) }
+    path
+}
+
+pub fn new_game() -> Game {
+    Game {
+        gold: START_GOLD
+        lives: START_LIVES
+        wave: 0
+        status: .Playing
+        path: default_path()
+        towers: []
+        enemies: []
+        to_spawn: 0
+        spawn_wait: 0
+        wave_hp: 0
+        tick_n: 0
+    }
+}
+
+pub fn on_map(x: u64, y: u64) -> bool {
+    x < WIDTH && y < HEIGHT
+}
+
+pub fn path_has(path: Vec<Cell>, x: u64, y: u64) -> bool {
+    for cell in path {
+        if cell.x == x && cell.y == y { return true }
+    }
+    false
+}
+
+pub fn tower_at(towers: Vec<Tower>, x: u64, y: u64) -> bool {
+    for t in towers {
+        if t.x == x && t.y == y { return true }
+    }
+    false
+}
+
+pub fn enemy_at(game: Game, x: u64, y: u64) -> bool {
+    for e in game.enemies {
+        if e.hp == 0 { continue }
+        if game.path.get_cloned(e.path_i) is .Some(cell) {
+            if cell.x == x && cell.y == y { return true }
+        }
+    }
+    false
+}
+
+pub fn dist2(ax: u64, ay: u64, bx: u64, by: u64) -> u64 {
+    let dx = if ax >= bx { ax - bx } else { bx - ax }
+    let dy = if ay >= by { ay - by } else { by - ay }
+    dx * dx + dy * dy
+}
+
+/// Place a tower on a free grass tile. Costs gold.
+pub fn place_tower(mut game: Game, x: u64, y: u64) fails { PlaceError } {
+    if game.status != .Playing { fail .GameOver }
+    if !on_map(x, y) { fail .OffMap }
+    if path_has(game.path, x, y) { fail .OnPath }
+    if tower_at(game.towers, x, y) { fail .Occupied }
+    if game.gold < TOWER_COST { fail .Broke }
+    game.gold -= TOWER_COST
+    game.towers.push(Tower { x, y, cooldown: 0 })
+}
+
+pub fn wave_enemy_count(wave: u64) -> u64 {
+    match wave {
+        1 => 4
+        2 => 5
+        3 => 6
+        4 => 8
+        _ => 0
+    }
+}
+
+pub fn wave_enemy_hp(wave: u64) -> u64 {
+    3 + wave
+}
+
+/// Start the next wave if the field is clear.
+pub fn start_wave(mut game: Game) -> bool {
+    if game.status != .Playing { return false }
+    if game.to_spawn > 0 || game.enemies.len() > 0 { return false }
+    if game.wave >= WAVE_COUNT { return false }
+    game.wave += 1
+    game.to_spawn = wave_enemy_count(game.wave)
+    game.wave_hp = wave_enemy_hp(game.wave)
+    game.spawn_wait = 0
+    game.tick_n = 0
+    true
+}
+
+pub fn wave_running(game: Game) -> bool {
+    game.to_spawn > 0 || game.enemies.len() > 0
+}
+
+/// Index of the living enemy furthest along the path and inside range.
+pub fn pick_target(game: Game, tower: Tower) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_i: u64 = 0
+    for i in 0..game.enemies.len() {
+        let e = game.enemies[i]
+        if e.hp == 0 { continue }
+        let .Some(cell) = game.path.get_cloned(e.path_i) else { continue }
+        if dist2(tower.x, tower.y, cell.x, cell.y) > TOWER_RANGE2 { continue }
+        if best is .None || e.path_i > best_i {
+            best = .Some(i)
+            best_i = e.path_i
+        }
+    }
+    best
+}
+
+fn spawn_one(mut game: Game) {
+    if game.to_spawn == 0 { return }
+    if game.spawn_wait > 0 {
+        game.spawn_wait -= 1
+        return
+    }
+    game.enemies.push(Enemy { path_i: 0, hp: game.wave_hp })
+    game.to_spawn -= 1
+    game.spawn_wait = SPAWN_GAP
+}
+
+fn move_enemies(mut game: Game) {
+    if game.tick_n % MOVE_EVERY != 0 { return }
+    let last = game.path.len() - 1
+    for e in mut game.enemies {
+        if e.hp == 0 { continue }
+        if e.path_i >= last {
+            e.hp = 0
+            if game.lives > 0 { game.lives -= 1 }
+        } else {
+            e.path_i += 1
+        }
+    }
+}
+
+fn shoot(mut game: Game) {
+    // Index the towers so targeting can still read the rest of `game`.
+    for ti in 0..game.towers.len() {
+        let t = game.towers[ti]
+        if t.cooldown > 0 {
+            game.towers[ti].cooldown -= 1
+            continue
+        }
+        let .Some(i) = pick_target(game, t) else { continue }
+        let hp = game.enemies[i].hp
+        if hp <= TOWER_DAMAGE {
+            game.enemies[i].hp = 0
+            game.gold += KILL_GOLD
+        } else {
+            game.enemies[i].hp = hp - TOWER_DAMAGE
+        }
+        game.towers[ti].cooldown = TOWER_COOLDOWN
+    }
+}
+
+fn sweep_dead(mut game: Game) {
+    game.enemies.retain { e => e.hp > 0 }
+}
+
+fn settle(mut game: Game) {
+    if game.lives == 0 {
+        game.status = .Lost
+        return
+    }
+    if game.wave >= WAVE_COUNT && !wave_running(game) {
+        game.status = .Won
+    }
+}
+
+/// Advance the simulation by one tick.
+/// Towers shoot first, then a new enemy can spawn and walk, so the next
+/// drawn frame still shows creeps on the road.
+pub fn tick(mut game: Game) {
+    if game.status != .Playing { return }
+    game.tick_n += 1
+    shoot(mut game)
+    sweep_dead(mut game)
+    spawn_one(mut game)
+    move_enemies(mut game)
+    sweep_dead(mut game)
+    settle(mut game)
+}
+
+/// Run ticks until the current wave is over, or the game ends.
+priv fn finish_wave(mut game: Game) {
+    let guard: u64 = 0
+    while wave_running(game) && game.status == .Playing && guard < 800 {
+        tick(mut game)
+        guard += 1
+    }
+}
+
+fn cell_glyph(game: Game, x: u64, y: u64) -> str {
+    if enemy_at(game, x, y) { return "E" }
+    if tower_at(game.towers, x, y) { return "T" }
+    if path_has(game.path, x, y) {
+        let start = game.path[0]
+        let end = game.path[game.path.len() - 1]
+        if start.x == x && start.y == y { return "S" }
+        if end.x == x && end.y == y { return "X" }
+        return "#"
+    }
+    "."
+}
+
+/// ASCII map plus lives, gold, and wave. Used by the terminal loop and tests.
+pub fn render(game: Game) -> str {
+    let out = "Lives ${game.lives}   Gold ${game.gold}   Wave ${game.wave}/${WAVE_COUNT}\n"
+    out.push("  ")
+    for x in 0..WIDTH { out.push("${x % 10}") }
+    out.push("\n")
+    for y in 0..HEIGHT {
+        out.push("$y ")
+        for x in 0..WIDTH {
+            out.push(cell_glyph(game, x, y))
+        }
+        out.push("\n")
+    }
+    out.push("S start   X exit   # path   T tower   E enemy   . grass\n")
+    match game.status {
+        .Playing => {
+            if wave_running(game) {
+                out.push("Wave in progress.\n")
+            } else {
+                out.push("Type: place X Y    start    help    quit\n")
+            }
+        }
+        .Won => out.push("You held the road. You win.\n")
+        .Lost => out.push("The gate fell. You lose.\n")
+    }
+    out
+}
+
+pub fn place_error_text(err: PlaceError) -> str {
+    match err {
+        .GameOver => "The game is already over."
+        .OffMap => "That tile is off the map."
+        .OnPath => "Towers cannot sit on the path."
+        .Occupied => "A tower is already there."
+        .Broke => "Not enough gold. A tower costs ${TOWER_COST}."
+    }
+}
