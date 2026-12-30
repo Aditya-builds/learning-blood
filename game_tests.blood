@@ -1,0 +1,141 @@
+namespace tower_defense
+
+test "path starts on the left and ends on the right" {
+    let path = default_path()
+    assert path.len() > 4
+    assert path[0].x == 0
+    assert path[path.len() - 1].x == WIDTH - 1
+}
+
+test "cannot place a tower on the path" {
+    let g = new_game()
+    let start = g.path[0]
+    let result = try place_tower(mut g, start.x, start.y)
+    assert result is .Err
+    assert g.towers.len() == 0
+    assert g.gold == START_GOLD
+}
+
+test "placing a tower spends gold" {
+    let g = new_game()
+    place_tower(mut g, 0, 0)?
+    assert g.towers.len() == 1
+    assert g.gold == START_GOLD - TOWER_COST
+}
+
+test "cannot place a second tower on the same tile" {
+    let g = new_game()
+    place_tower(mut g, 1, 0)?
+    let again = try place_tower(mut g, 1, 0)
+    assert again is .Err
+    assert g.towers.len() == 1
+}
+
+test "cannot place a tower without enough gold" {
+    let g = new_game()
+    g.gold = TOWER_COST - 1
+    let result = try place_tower(mut g, 2, 0)
+    assert result is .Err
+    assert g.towers.len() == 0
+}
+
+test "start_wave puts enemies on the road" {
+    let g = new_game()
+    assert start_wave(mut g)
+    tick(mut g)
+    assert g.wave == 1
+    assert g.enemies.len() == 1
+    // First tick is odd, so the creep spawns and waits before stepping.
+    assert g.enemies[0].path_i == 0
+    tick(mut g)
+    assert g.enemies[0].path_i == 1
+}
+
+test "an enemy that reaches the exit costs a life" {
+    let g = new_game()
+    assert start_wave(mut g)
+    // No towers: every creep leaks.
+    finish_wave(mut g)
+    assert g.lives == START_LIVES - wave_enemy_count(1)
+    assert g.enemies.len() == 0
+}
+
+test "a tower in range kills enemies and pays gold" {
+    let g = new_game()
+    // Sit beside the first stretch of road.
+    place_tower(mut g, 2, 2)?
+    place_tower(mut g, 2, 4)?
+    let gold_after_build = g.gold
+    assert start_wave(mut g)
+    finish_wave(mut g)
+    assert g.lives == START_LIVES
+    assert g.gold > gold_after_build
+    assert g.status == .Playing
+}
+
+test "two starter towers can hold wave 2" {
+    let g = new_game()
+    place_tower(mut g, 2, 2)?
+    place_tower(mut g, 2, 4)?
+    assert start_wave(mut g)
+    finish_wave(mut g)
+    assert start_wave(mut g)
+    finish_wave(mut g)
+    assert g.lives == START_LIVES
+    assert g.wave == 2
+}
+
+test "towers ignore enemies out of range" {
+    let g = new_game()
+    place_tower(mut g, 0, 0)?
+    let tower = g.towers[0]
+    g.enemies.push(Enemy { path_i: 0, hp: 4 })
+    // Path start is (0, 3); tower at (0, 0) is 9 tiles squared away, outside range 2.
+    assert pick_target(g, tower) is .None
+}
+
+test "towers shoot the enemy furthest along the path" {
+    let g = new_game()
+    place_tower(mut g, 2, 2)?
+    let tower = g.towers[0]
+    g.enemies.push(Enemy { path_i: 1, hp: 4 })
+    g.enemies.push(Enemy { path_i: 3, hp: 4 })
+    let .Some(i) = pick_target(g, tower) else {
+        assert false
+        return
+    }
+    assert i == 1
+    assert g.enemies[i].path_i == 3
+}
+
+test "clearing every wave wins" {
+    let g = new_game()
+    place_tower(mut g, 2, 2)?
+    place_tower(mut g, 2, 4)?
+    for _ in 1..=WAVE_COUNT {
+        assert start_wave(mut g)
+        finish_wave(mut g)
+        if g.gold >= TOWER_COST && g.towers.len() < 4 {
+            let _ = try place_tower(mut g, 6, 0)
+        }
+    }
+    assert g.status == .Won
+    assert g.lives > 0
+}
+
+test "losing every life ends the game" {
+    let g = new_game()
+    g.lives = 1
+    assert start_wave(mut g)
+    finish_wave(mut g)
+    assert g.status == .Lost
+    assert g.lives == 0
+}
+
+test "render shows lives gold and wave" {
+    let g = new_game()
+    let screen = render(g)
+    assert screen.contains("Lives")
+    assert screen.contains("Gold")
+    assert screen.contains("Wave")
+}
